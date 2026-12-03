@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "t7.ddc",
+  "name": "DDC Display Keys",
+  "version": "1.0.0",
+  "author": "t7",
+  "description": "Keyboard brightness and contrast for external DDC/CI displays (0-100, step 5). No bar or tray widget. Internal panels stay on the stock Omarchy brightness path.",
+  "kinds": ["service"],
+  "entryPoints": { "service": "Service.qml" },
+  "license": "MIT"
+}

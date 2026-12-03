@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+#
+# ddc — backend for t7.ddc-contrast. EXTERNAL DDC/CI ONLY. No internal panels.
+#
+#   ddc list                       JSON array of external DDC/CI displays + values
+#   ddc get <monitor>              one display as JSON
+#   ddc set-brightness <monitor> <0-100>
+#   ddc set-contrast   <monitor> <0-100>
+#   ddc step-brightness <monitor|@focused> <+/-steps>
+#   ddc step-contrast   <monitor|@focused> <+/-steps>
+#
+# Brightness = DDC/CI VCP 0x10; contrast = DDC/CI VCP 0x12 (only when supported).
+# Range 0..100, step 5. Uses ddcutil (robust; no raw i2c). flock-serialized.
+set -uo pipefail
+
+readonly STEP=5 MIN=0 MAX=100
+readonly VCP_BRIGHTNESS=10   # 0x10
+readonly VCP_CONTRAST=12     # 0x12
+readonly CACHE_TTL=300
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+clamp() { local v=$1; (( v<MIN )) && v=$MIN; (( v>MAX )) && v=$MAX; printf '%d' "$v"; }
+snap() { local v=$1; [[ $v=~^[+-]?[0-9]+$ ]] || v=0; v=${v#+}; v=$(clamp "$v"); v=$(( (v+STEP/2)/STEP*STEP )); (( v>MAX )) && v=MAX; printf '%d' "$v"; }
+
+pct_from_raw() { local raw=$1 max=$2; [[ $raw=~^[0-9]+$ ]]||raw=0; [[ $max=~^[0-9]+$ ]]||max=0; (( max<=0 )) && { printf '0'; return; }; (( raw>max )) && raw=max; printf '%d' $(( (raw*100+max/2)/max )); }
+raw_from_pct() { local pct=$1 max=$2; [[ $pct=~^[+-]?[0-9]+$ ]]||pct=0; pct=${pct#+}; [[ $max=~^[0-9]+$ ]]||max=0; (( max<=0 )) && { printf '0'; return; }; pct=$(clamp "$pct"); local r=$(( (pct*max+50)/100 )); (( r>max )) && r=max; (( r<0 )) && r=0; printf '%d' "$r"; }
+
+sanitize() { printf '%s' "${1//[^[:alnum:]_.-]/_}"; }
+remember() {
+    local mon=$1 prop=$2 val=$3 d
+    d=$(cache_dir 2>/dev/null) || return 0
+    printf '%s %s\n' "$val" "$(date +%s)" >"$d/$(sanitize "$mon").$prop.last" 2>/dev/null || true
+}
+cache_dir() { [[ -n ${XDG_RUNTIME_DIR:-} ]] || return 1; local d="$XDG_RUNTIME_DIR/t7-ddc"; mkdir -p "$d" 2>/dev/null || return 1; chmod 700 "$d" 2>/dev/null; printf '%s' "$d"; }
+
+have_ddc() { have ddcutil; }
+monitor_is_internal() { [[ $1 =~ ^(eDP|LVDS|DSI)- ]]; }
+
+# ---- DDC bus detection (external only) ----
+detect_ddc_bus() {
+    local connector=$1
+    have_ddc || return 1; [[ -n $connector ]] || return 1
+    monitor_is_internal "$connector" && return 1
+    ddcutil --skip-ddc-checks detect --brief 2>/dev/null | awk -v target="$connector" '
+        /^Display [0-9]+/  { in_display=1; bus=""; next }
+        /^Invalid display/ { in_display=0; bus=""; next }
+        /I2C bus:/         { bus=$NF; sub(/^.*\/i2c-/, "", bus); next }
+        /DRM connector:/   { conn=$NF; sub(/^card[0-9]+-/, "", conn); if (in_display && conn==target && bus!="") { print bus; exit } bus=""; next }
+    '
+}
+
+ddc_bus() {
+    local connector=$1 cf="" bus="" cached_ts="" now
+    have_ddc || return 1; [[ -n $connector ]] || return 1
+    monitor_is_internal "$connector" && return 1
+    if cf=$(cache_dir 2>/dev/null); then
+        cf="$cf/bus.$(sanitize "$connector")"
+        if [[ -r $cf ]]; then
+            read -r bus cached_ts <"$cf" 2>/dev/null || true
+            if [[ $bus=~^[0-9]+$ && $cached_ts=~^[0-9]+$ ]]; then
+                now=$(date +%s); if (( now-cached_ts < CACHE_TTL )); then printf '%d' "$bus"; return 0; fi
+            fi
+            bus=""
+        fi
+    fi
+    bus=$(detect_ddc_bus "$connector")
+    if [[ $bus=~^[0-9]+$ ]]; then
+        [[ -n $cf ]] && { mkdir -p "${cf%/*}" 2>/dev/null; printf '%s %s\n' "$bus" "$(date +%s)" >"$cf" 2>/dev/null || true; }
+        printf '%d' "$bus"; return 0
+    fi
+    [[ -n $cf ]] && rm -f "$cf" 2>/dev/null || true
+    return 1
+}
+
+vcp_read() {
+    local bus=$1 code=$2
+    have_ddc || return 1; [[ $bus=~^[0-9]+$ ]] || return 1
+    with_lock "$bus" _vcp_read_raw "$bus" "$code"
+}
+_vcp_read_raw() {
+    ddcutil --bus "$1" --skip-ddc-checks getvcp "$2" --brief 2>/dev/null | awk -v code="$2" '
+        $1=="VCP" && $2==code && $3=="C" && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ && $5>0 { print $4,$5; found=1; exit } END{ exit !found }'
+}
+vcp_set() {
+    local bus=$1 code=$2 raw=$3
+    have_ddc || return 1; [[ $bus=~^[0-9]+$ && $raw=~^[0-9]+$ && $code=~^[0-9]+$ ]] || return 1
+    ddcutil --bus "$bus" --skip-ddc-checks --noverify setvcp "$code" "$raw" >/dev/null 2>&1
+}
+with_lock() {
+    local bus=$1; shift; local d lf=""
+    if d=$(cache_dir 2>/dev/null); then
+        lf="$d/lock.$bus"; local fd
+        if exec {fd}>"$lf" 2>/dev/null; then flock -w 1 "$fd" 2>/dev/null || true; "$@"; local rc=$?; exec {fd}>&- 2>/dev/null || true; return $rc; fi
+    fi
+    "$@"
+}
+
+# cached hardware max per feature
+ddc_max() {
+    local bus=$1 code=$2 d cf cached
+    [[ $bus=~^[0-9]+$ ]] || return 1
+    if d=$(cache_dir 2>/dev/null); then cf="$d/max.$bus.$code"; if [[ -r $cf ]]; then read -r cached <"$cf" 2>/dev/null||true; [[ $cached=~^[0-9]+$ && $cached -gt 0 ]] && { printf '%d' "$cached"; return 0; }; fi; fi
+    local v; v=$(vcp_read "$bus" "$code") || return 1
+    local cur max; read -r cur max <<<"$v"; [[ $max=~^[0-9]+$ && $max -gt 0 ]] || return 1
+    [[ -n ${cf:-} ]] && printf '%s\n' "$max" >"$cf" 2>/dev/null || true
+    printf '%d' "$max"
+}
+
+# ---- monitors (external DDC only) ----
+focused_monitor() {
+    if have omarchy-hyprland-monitor-focused; then omarchy-hyprland-monitor-focused 2>/dev/null && return; fi
+    if have hyprctl; then hyprctl monitors -j 2>/dev/null | jq -r '.[]|select(.focused==true).name' 2>/dev/null | head -n1; fi
+}
+resolve_monitor() { case "$1" in ''|@focused|@) focused_monitor ;; *) printf '%s' "$1";; esac; }
+
+emit_monitor() {
+    local name=$1 model=$2 enabled=$3 focused=$4 bus=$5
+    local brightnessSupported=false contrastSupported=false brightness=null contrast=null v cur max
+    if v=$(vcp_read "$bus" "$VCP_BRIGHTNESS"); then brightnessSupported=true; read -r cur max <<<"$v"; brightness=$(snap "$(pct_from_raw "$cur" "$max")"); fi
+    if v=$(vcp_read "$bus" "$VCP_CONTRAST"); then contrastSupported=true; read -r cur max <<<"$v"; contrast=$(snap "$(pct_from_raw "$cur" "$max")"); fi
+    jq -nc --arg name "$name" --arg model "$model" --argjson enabled "$enabled" --argjson focused "$focused" \
+        --argjson bus "$bus" --argjson brightnessSupported "$brightnessSupported" --argjson contrastSupported "$contrastSupported" \
+        --argjson brightness "$brightness" --argjson contrast "$contrast" \
+        '{name:$name,model:$model,kind:"external",enabled:$enabled,focused:$focused,ddc:true,bus:$bus,brightnessSupported:$brightnessSupported,contrastSupported:$contrastSupported,brightness:$brightness,contrast:$contrast}'
+}
+
+list_ddc() {
+    have_ddc || { printf '[]'; return; }
+    local mons tsv name model enabled focused bus
+    mons=$(hyprctl monitors all -j 2>/dev/null || echo '[]')
+    tsv=$(printf '%s' "$mons" | jq -r '.[] | select((.name|test("^(eDP|LVDS|DSI)-"))|not) | [.name, ((.model//"")|gsub("[\t\r\n]";" ")), ((.disabled!=true)|tostring), ((.focused==true)|tostring)] | @tsv' 2>/dev/null)
+    {
+        while IFS=$'\t' read -r name model enabled focused; do
+            [[ -n $name ]] || continue
+            bus=$(ddc_bus "$name") || continue     # only DDC-capable external displays
+            emit_monitor "$name" "$model" "$enabled" "$focused" "$bus"
+        done <<<"$tsv"
+    } | jq -s '.'
+}
+
+get_one() { list_ddc | jq -c --arg n "$1" '.[]|select(.name==$n)' | head -n1; }
+
+# lightweight single-value reads (no full scan)
+getprop() {
+    local monitor=$1 prop=$2
+    case "$prop" in
+        contrastSupported)
+            local bus v; bus=$(ddc_bus "$monitor") || { printf 'false'; return 1; }
+            if vcp_read "$bus" "$VCP_CONTRAST" >/dev/null 2>&1; then printf 'true'; else printf 'false'; return 1; fi ;;
+        brightnessSupported)
+            local bus; bus=$(ddc_bus "$monitor") || { printf 'false'; return 1; }
+            if vcp_read "$bus" "$VCP_BRIGHTNESS" >/dev/null 2>&1; then printf 'true'; else printf 'false'; return 1; fi ;;
+        brightness|contrast)
+            current_value "$monitor" "$prop" ;;
+        *) return 2 ;;
+    esac
+}
+
+# ---- set / step ----
+set_brightness() {
+    local monitor=$1 pct=$2 bus max raw
+    pct=$(snap "$pct"); bus=$(ddc_bus "$monitor") || return 1
+    max=$(ddc_max "$bus" "$VCP_BRIGHTNESS") || max=100
+    raw=$(raw_from_pct "$pct" "$max")
+    with_lock "$bus" vcp_set "$bus" "$VCP_BRIGHTNESS" "$raw" || return 1
+    remember "$monitor" brightness "$pct"
+}
+set_contrast() {
+    local monitor=$1 pct=$2 bus max raw
+    pct=$(snap "$pct"); bus=$(ddc_bus "$monitor") || return 1
+    max=$(ddc_max "$bus" "$VCP_CONTRAST") || return 1
+    raw=$(raw_from_pct "$pct" "$max")
+    with_lock "$bus" vcp_set "$bus" "$VCP_CONTRAST" "$raw" || return 1
+    remember "$monitor" contrast "$pct"
+}
+
+current_value() {
+    local monitor=$1 prop=$2 bus v cur max
+    bus=$(ddc_bus "$monitor") || return 1
+    if [[ $prop == brightness ]]; then v=$(vcp_read "$bus" "$VCP_BRIGHTNESS") || return 1; else v=$(vcp_read "$bus" "$VCP_CONTRAST") || return 1; fi
+    read -r cur max <<<"$v"; snap "$(pct_from_raw "$cur" "$max")"
+}
+
+step_value() {
+    local monitor prop=$2 steps=$3
+    monitor=$(resolve_monitor "$1"); [[ $steps=~^[+-]?[0-9]+$ ]] || steps=0; steps=${steps#+}
+    local cur; cur=$(current_value "$monitor" "$prop") || return 1; [[ $cur=~^[0-9]+$ ]] || cur=0
+    local target; target=$(snap $(( cur + steps*STEP ))); local rc=0
+    case "$prop" in brightness) set_brightness "$monitor" "$target"||rc=1;; contrast) set_contrast "$monitor" "$target"||rc=1;; *) return 1;; esac
+    (( rc==0 )) && printf '%s\t%d\n' "$monitor" "$target"; return $rc
+}
+
+main() {
+    local cmd=${1:-}
+    case "$cmd" in
+        list) list_ddc ;;
+        get) [[ -n ${2:-} ]] || return 2; get_one "$2" ;;
+        getprop) [[ -n ${2:-} && -n ${3:-} ]] || return 2; getprop "$2" "$3" ;;
+        set-brightness) set_brightness "$2" "$3" ;;
+        set-contrast) set_contrast "$2" "$3" ;;
+        step-brightness) step_value "$2" brightness "$3" ;;
+        step-contrast) step_value "$2" contrast "$3" ;;
+        ''|-h|--help|help) sed -n '2,20p' "$0" ;;
+        *) echo "unknown command: $cmd" >&2; return 2 ;;
+    esac
+}
+main "$@"

@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+#
+# key — keyboard brightness/contrast for external DDC/CI displays.
+#
+#   key <brightness|contrast> <+/-1> [monitor|@focused]   (press + key repeat)
+#       Internal panel  -> calls the stock omarchy-brightness-display right away
+#                          (exactly the original behaviour; brightness keys keep
+#                          their stock feel, Shift stays "maximum"/"minimum").
+#       External DDC/CI -> stages the step locally (fake value + OSD) and does
+#                          NOT touch the monitor yet.
+#   key commit [monitor|@focused]                          (key release)
+#       Sends ONE absolute set-* per pending property with the final value.
+#   key cancel [monitor|@focused]                          (abort pending)
+#
+# Range 0..100, step 5. Internal panels never get DDC writes.
+#
+# Every key event is a 5% step, exactly like the stock internal shortcut.
+set -uo pipefail
+
+self_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+BACKEND="$self_dir/ddc"
+
+STEP=5; MIN=0; MAX=100
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/t7-ddc"
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+
+have() { command -v "$1" >/dev/null 2>&1; }
+sanitize() { printf '%s' "${1//[^[:alnum:]_.-]/_}"; }
+clamp() { local v=$1; (( v<MIN )) && v=$MIN; (( v>MAX )) && v=$MAX; printf '%d' "$v"; }
+snap() {
+    local v=$1
+    [[ $v =~ ^[+-]?[0-9]+$ ]] || v=0
+    v=${v#+}; v=$(clamp "$v")
+    v=$(( (v+STEP/2)/STEP*STEP ))
+    (( v>MAX )) && v=$MAX
+    printf '%d' "$v"
+}
+
+osd() {
+    local prop=$1 value=$2
+    [[ $value =~ ^[0-9]+$ ]] || return 0
+    have omarchy-osd || return 0
+    if [[ $prop == brightness ]]; then
+        omarchy-osd -i brightness -p "$value" >/dev/null 2>&1 || true
+    else
+        # Distinct contrast glyph, progress bar like brightness, language-neutral.
+        omarchy-osd -i "◐" -p "$value" >/dev/null 2>&1 || true
+    fi
+}
+
+resolve_monitor() {
+    local m=${1:-@focused}
+    case "$m" in ''|@focused|@) m="";; esac
+    if [[ -z $m ]]; then
+        if have omarchy-hyprland-monitor-focused; then
+            m=$(omarchy-hyprland-monitor-focused 2>/dev/null || true)
+        fi
+        if [[ -z $m ]] && have hyprctl; then
+            m=$(hyprctl monitors -j 2>/dev/null | jq -r '.[]|select(.focused==true).name' 2>/dev/null | head -n1)
+        fi
+    fi
+    printf '%s' "$m"
+}
+
+monitor_is_internal() { [[ $1 =~ ^(eDP|LVDS|DSI)- ]]; }
+
+pending_file() { printf '%s/%s.%s.pending' "$STATE_DIR" "$(sanitize "$1")" "$2"; }
+last_file() { printf '%s/%s.%s.last' "$STATE_DIR" "$(sanitize "$1")" "$2"; }
+
+lock_state() {
+    if have flock; then
+        exec 9>"$STATE_DIR/.key.lock" 2>/dev/null || true
+        flock 9 2>/dev/null || true
+    fi
+}
+unlock_state() {
+    if have flock; then flock -u 9 2>/dev/null || true; fi
+}
+
+stock_brightness() {
+    local dir=$1 mon=$2
+    if have omarchy-brightness-display; then
+        if [[ $dir == up ]]; then
+            omarchy-brightness-display --monitor "$mon" "+5%"
+        else
+            omarchy-brightness-display --monitor "$mon" "5%-"
+        fi
+    elif have brightnessctl; then
+        if [[ $dir == up ]]; then brightnessctl set "+5%" >/dev/null 2>&1; else brightnessctl set "5%-" >/dev/null 2>&1; fi
+    fi
+}
+
+# Apply every pending file; caller holds the lock. Prints the last applied
+# "prop<TAB>value" pairs through OSD after unlocking.
+apply_pending_locked() {
+    local pf mon prop val rc=0
+    shopt -s nullglob
+    for pf in "$STATE_DIR"/*.pending; do
+        IFS=$'\t' read -r mon prop val <"$pf" 2>/dev/null || true
+        rm -f "$pf" 2>/dev/null || true
+        [[ -n ${mon:-} && -n ${prop:-} && $val =~ ^[0-9]+$ ]] || continue
+        monitor_is_internal "$mon" && continue
+        if "$BACKEND" "set-$prop" "$mon" "$val" >/dev/null 2>&1; then
+            printf '%s %s\n' "$val" "$(date +%s)" >"$(last_file "$mon" "$prop")" 2>/dev/null || true
+            printf '%s\t%s\n' "$prop" "$val" >"$STATE_DIR/.applied"
+            rc=1
+        fi
+    done
+    shopt -u nullglob
+    return $rc
+}
+
+# ---------------------------------------------------------------- commit ---
+if [[ ${1:-} == "commit" || ${1:-} == "apply" ]]; then
+    # A key release can race the last repeat; settle until no new pending
+    # appears, so the final value is the one that reaches the monitor.
+    for _round in 1 2 3 4; do
+        lock_state
+        if ! apply_pending_locked; then
+            unlock_state
+            break
+        fi
+        if [[ -r $STATE_DIR/.applied ]]; then
+            IFS=$'\t' read -r prop val <"$STATE_DIR/.applied"
+            rm -f "$STATE_DIR/.applied" 2>/dev/null || true
+            unlock_state
+            osd "$prop" "$val"
+        else
+            unlock_state
+        fi
+        sleep 0.03
+    done
+    rm -f "$STATE_DIR/.applied" 2>/dev/null || true
+    exit 0
+fi
+
+# ---------------------------------------------------------------- cancel ---
+if [[ ${1:-} == "cancel" ]]; then
+    lock_state
+    shopt -s nullglob
+    rm -f "$STATE_DIR"/*.pending 2>/dev/null || true
+    shopt -u nullglob
+    exit 0
+fi
+
+# -------------------------------------------------------------- accumulate --
+prop=${1:-brightness}; steps=${2:-+1}
+case "$prop" in brightness|contrast) ;; *) exit 2;; esac
+[[ $steps =~ ^[+-]?[0-9]+$ ]] || steps=+1
+steps=${steps#+}
+
+mon=$(resolve_monitor "${3:-@focused}")
+[[ -n $mon ]] || exit 0
+
+# ----- internal panel: the original stock shortcut behaviour, applied now -----
+if monitor_is_internal "$mon"; then
+    if [[ $prop == brightness ]]; then
+        if (( steps >= 0 )); then stock_brightness up "$mon"; else stock_brightness down "$mon"; fi
+    else
+        # Contrast is DDC-only. Shift + brightness does nothing on internal panels.
+        exit 0
+    fi
+    exit 0
+fi
+
+# ----- external DDC/CI: stage locally, write once on key release -----
+lock_state
+
+pf=$(pending_file "$mon" "$prop")
+if [[ -r $pf ]]; then
+    IFS=$'\t' read -r _pmon _pprop base <"$pf" 2>/dev/null || true
+    [[ ${_pprop:-} == "$prop" && $base =~ ^[0-9]+$ ]] || base=""
+else
+    base=""
+fi
+
+# Baseline for the first press of a hold: the last value we wrote is good for
+# a few minutes, which keeps the first step instant. Otherwise read hardware
+# once (that read also acts as the "is this VCP supported?" probe).
+if [[ -z $base ]]; then
+    lf=$(last_file "$mon" "$prop")
+    if [[ -r $lf ]]; then
+        IFS=' ' read -r cached ts <"$lf" 2>/dev/null || true
+        if [[ $cached =~ ^[0-9]+$ && $ts =~ ^[0-9]+$ ]] && (( $(date +%s) - ts < 900 )); then
+            base=$cached
+        fi
+    fi
+fi
+if [[ -z $base ]]; then
+    base=$("$BACKEND" getprop "$mon" "$prop" 2>/dev/null) || base=""
+    if [[ ! $base =~ ^[0-9]+$ ]]; then
+        unlock_state
+        exit 0
+    fi
+fi
+
+new=$(snap $(( base + steps*STEP )))
+printf '%s\t%s\t%s\n' "$mon" "$prop" "$new" >"$pf" 2>/dev/null || true
+
+# Release the lock before spawning the OSD.
+unlock_state
+
+osd "$prop" "$new"
+exit 0
